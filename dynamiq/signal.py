@@ -15,6 +15,10 @@ do not:
     reject bootstrap targets that were never detached -- the single most common
     silent RL bug.
 
+A third static label, ``boundary``, records how sequence-derived data (GAE
+advantages, returns) treats episode ends -- so the compiler can reject an
+estimate that silently chains across an episode reset.
+
 These are computed structurally as the graph is built, so they cost nothing at
 runtime and are available for static analysis (``verify`` / ``explain``).
 """
@@ -59,6 +63,34 @@ def combine_provenance(a: Provenance, b: Provenance) -> Provenance:
     return Provenance.CONFLICT
 
 
+class Boundary(enum.Enum):
+    """Static label describing how a signal treats episode boundaries.
+
+    Only sequence-derived data (multi-step returns, GAE advantages) can get this
+    wrong: computed over a rollout that holds several episodes, an estimator
+    that is not told where each episode ended chains one episode's value into
+    the previous one's advantage. The classic case is a time-limit truncation
+    reported to the buffer as "not done".
+    """
+
+    AGNOSTIC = "agnostic"    # no cross-time dependence (single transitions, constants, params)
+    RESPECTED = "respected"  # stops at every episode end; time-limit truncations bootstrap
+    CROSSES = "crosses"      # may chain across an episode reset (silently biased)
+
+    def __str__(self) -> str:
+        return self.value
+
+
+def combine_boundary(a: Boundary, b: Boundary) -> Boundary:
+    """Boundary algebra: CROSSES is absorbing (one leaky input taints the
+    result), then RESPECTED, with AGNOSTIC as the identity."""
+    if a is Boundary.CROSSES or b is Boundary.CROSSES:
+        return Boundary.CROSSES
+    if a is Boundary.RESPECTED or b is Boundary.RESPECTED:
+        return Boundary.RESPECTED
+    return Boundary.AGNOSTIC
+
+
 # A runtime context is just the materialized batch for this step: field -> tensor.
 Context = dict[str, torch.Tensor]
 
@@ -78,11 +110,17 @@ class Signal:
         parents: list["Signal"],
         provenance: Provenance,
         carries_grad: bool,
+        boundary: Boundary | None = None,
     ) -> None:
         self.label = label
         self.parents = parents
         self.provenance = provenance
         self.carries_grad = carries_grad
+        if boundary is None:  # default: inherited from parents
+            boundary = Boundary.AGNOSTIC
+            for p in parents:
+                boundary = combine_boundary(boundary, p.boundary)
+        self.boundary = boundary
 
     # --- evaluation -------------------------------------------------------
     def eval(self, ctx: Context) -> torch.Tensor:  # pragma: no cover - abstract
@@ -166,9 +204,12 @@ class Signal:
     def clamp(self, lo: float, hi: float) -> "Signal":
         return UnaryOp(self, lambda t: t.clamp(lo, hi), f"clamp[{lo},{hi}]", keep_grad=True)
 
+    def squeeze(self, dim: int = -1) -> "Signal":
+        return UnaryOp(self, lambda t: t.squeeze(dim), f"squeeze({dim})", keep_grad=True)
+
     def __repr__(self) -> str:
         g = "grad" if self.carries_grad else "stop"
-        return f"<Signal {self.label} [{self.provenance}, {g}]>"
+        return f"<Signal {self.label} [{self.provenance}, {g}, {self.boundary}]>"
 
 
 # --------------------------------------------------------------------------
@@ -304,14 +345,16 @@ def concat(a: Any, b: Any) -> Signal:
 class DataField(Signal):
     """A field (obs / action / reward / ...) of a materialized batch from a data
     source. Data never carries gradients and is tagged with the source's
-    provenance."""
+    provenance and the field's episode-boundary semantics."""
 
-    def __init__(self, key: str, field: str, provenance: Provenance) -> None:
+    def __init__(self, key: str, field: str, provenance: Provenance,
+                 boundary: Boundary = Boundary.AGNOSTIC) -> None:
         super().__init__(
             label=f"{field}",
             parents=[],
             provenance=provenance,
             carries_grad=False,
+            boundary=boundary,
         )
         self.key = key  # unique per-source key in the materialized context
 

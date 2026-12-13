@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from .losses import Detached, Loss, RequiresProv
 from .networks import NetworkApply
-from .signal import Provenance, Signal
+from .signal import Boundary, Provenance, Signal
 from .targets import TargetApply
 
 
@@ -46,6 +46,10 @@ def verify(objective: Loss | list[Loss]) -> list[Finding]:
         if node.provenance is Provenance.CONFLICT:
             findings.append(
                 Finding("error", f"`{node.label}` mixes on-policy and off-policy data.")
+            )
+        if node.boundary is Boundary.CROSSES and not node.parents:
+            findings.append(
+                Finding("error", f"`{node.label}` may chain across episode boundaries.")
             )
 
     for loss in losses:

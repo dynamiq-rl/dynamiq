@@ -70,7 +70,15 @@ def main() -> None:
             action, logp, value = act(pi, vf, obs_t)
             next_obs, reward, terminated, truncated, _ = env.step(action)
             done = terminated or truncated
-            rollout.add(obs, action, reward, terminated, value, logp)
+            # A time-limit cut-off is not a terminal state: GAE bootstraps it from
+            # V(final obs) -- the obs *before* reset -- and stops the recursion there.
+            final_value = None
+            if truncated and not terminated:
+                with torch.no_grad():
+                    final_obs_t = torch.as_tensor(next_obs, dtype=torch.float32, device=algo.device)
+                    final_value = float(vf.module(final_obs_t).item())
+            rollout.add(obs, action, reward, terminated, value, logp,
+                        truncated=truncated, final_value=final_value)
             obs = next_obs
             ep_return += reward
             if done:
