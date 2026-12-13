@@ -17,7 +17,7 @@ from .losses import Detached, Loss, RequiresProv
 from .networks import Network, NetworkApply
 from .optim import OptimizerSpec, SchedulerSpec
 from .params import Parameter
-from .signal import DataField, Provenance, Signal
+from .signal import Boundary, DataField, Provenance, Signal
 from .sources import Source
 from .targets import Target, TargetApply
 
@@ -46,7 +46,18 @@ def _type_check(losses: list[Loss], nodes: list[Signal]) -> None:
                 "split it or correct one source's provenance."
             )
 
-    # 2. Per-objective obligations (referencing specific nodes).
+    # 2. No objective may depend on an estimate that chains across episodes.
+    for node in nodes:
+        if node.boundary is Boundary.CROSSES:
+            raise DynamiqTypeError(
+                f"Signal `{node.label}` may chain across episode boundaries: its "
+                "source does not know where episodes were cut off by time limits, "
+                "so GAE/returns leak value from the next episode into this one. "
+                'Fix: use RolloutBuffer(time_limits="bootstrap") and pass '
+                "`truncated=` (and `final_value=` on truncation) to `add()`."
+            )
+
+    # 3. Per-objective obligations (referencing specific nodes).
     for loss in losses:
         for ob in loss.obligations:
             if isinstance(ob, Detached):

@@ -26,7 +26,7 @@ def test_value_network_output_shape():
 def test_value_network_in_ppo_graph():
     roll = dq.RolloutBuffer(capacity=256, obs_dim=4)
     for _ in range(256):
-        roll.add(np.zeros(4, np.float32), 0, 1.0, False, 0.0, -0.69)
+        roll.add(np.zeros(4, np.float32), 0, 1.0, False, 0.0, -0.69, truncated=False)
     roll.compute_gae(last_value=0.0, gamma=0.99, lam=0.95)
 
     pi = dq.PolicyNetwork("pi", 4, 2)

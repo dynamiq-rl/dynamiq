@@ -12,20 +12,32 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from .signal import Context, DataField, Provenance
+from .exceptions import DynamiqConfigError
+from .signal import Boundary, Context, DataField, Provenance
 
 
 class Source:
     """Base for data sources. Exposes named fields as typed Signals and knows
-    how to materialize a concrete batch each update."""
+    how to materialize a concrete batch each update.
+
+    ``boundaries`` declares the episode-boundary semantics of sequence-derived
+    fields (e.g. GAE advantages); unlisted fields are single-step data and are
+    ``Boundary.AGNOSTIC``."""
 
     provenance: Provenance
 
-    def __init__(self, key: str, fields: tuple[str, ...]) -> None:
+    def __init__(self, key: str, fields: tuple[str, ...],
+                 boundaries: dict[str, Boundary] | None = None) -> None:
         self._key = key
         self._fields = fields
+        boundaries = boundaries or {}
         for field in fields:
-            df = DataField(key=f"{key}/{field}", field=field, provenance=self.provenance)
+            df = DataField(
+                key=f"{key}/{field}",
+                field=field,
+                provenance=self.provenance,
+                boundary=boundaries.get(field, Boundary.AGNOSTIC),
+            )
             df.source = self  # lets the compiler discover sources from the graph
             setattr(self, field, df)
 
@@ -157,31 +169,86 @@ class ReplaySample(Source):
 # --------------------------------------------------------------------------
 class RolloutBuffer:
     """Fixed-horizon storage of on-policy transitions, with GAE advantage /
-    return computation. Filled fresh each policy iteration, then cleared."""
+    return computation. Filled fresh each policy iteration, then cleared.
 
-    def __init__(self, capacity: int, obs_dim: int) -> None:
+    A rollout usually spans several episodes, so GAE must know where each one
+    ended -- and *why*. ``time_limits`` sets that contract:
+
+    * ``"bootstrap"`` (default): ``add`` must be told ``truncated=`` on every
+      step, plus ``final_value=V(final_obs)`` when an episode is cut off by a
+      time limit. GAE stops at every episode end and bootstraps truncations.
+      Advantages/returns are typed ``Boundary.RESPECTED``.
+    * ``"ignore"``: the collector only reports terminations (e.g. it resets on
+      time limits without telling the buffer), so GAE chains across those
+      resets. Advantages/returns are typed ``Boundary.CROSSES`` and the
+      compiler rejects any objective built on them.
+    """
+
+    _TIME_LIMITS = ("bootstrap", "ignore")
+
+    def __init__(self, capacity: int, obs_dim: int, time_limits: str = "bootstrap") -> None:
+        if time_limits not in self._TIME_LIMITS:
+            raise DynamiqConfigError(
+                f"RolloutBuffer time_limits must be one of {self._TIME_LIMITS}; "
+                f"got {time_limits!r}."
+            )
         self.capacity = capacity
         self.obs_dim = obs_dim
+        self.time_limits = time_limits
         self.reset_storage()
+
+    @property
+    def boundary(self) -> Boundary:
+        """Static episode-boundary type of this buffer's GAE outputs."""
+        return Boundary.RESPECTED if self.time_limits == "bootstrap" else Boundary.CROSSES
 
     def reset_storage(self) -> None:
         c, d = self.capacity, self.obs_dim
         self.obs = np.zeros((c, d), dtype=np.float32)
         self.action = np.zeros((c,), dtype=np.int64)
         self.reward = np.zeros((c,), dtype=np.float32)
-        self.done = np.zeros((c,), dtype=np.float32)
+        self.terminated = np.zeros((c,), dtype=np.float32)
+        self.truncated = np.zeros((c,), dtype=np.float32)
+        self.final_value = np.zeros((c,), dtype=np.float32)  # V(final_obs) at truncations
         self.value = np.zeros((c,), dtype=np.float32)
         self.log_prob = np.zeros((c,), dtype=np.float32)
         self.advantage = np.zeros((c,), dtype=np.float32)
         self.return_ = np.zeros((c,), dtype=np.float32)
         self._n = 0
 
-    def add(self, obs, action, reward, done, value, log_prob) -> None:
+    def add(self, obs, action, reward, terminated, value, log_prob, *,
+            truncated: bool | None = None, final_value: float | None = None) -> None:
+        """Store one step. ``terminated`` is a true MDP termination (no
+        bootstrap). In ``time_limits="bootstrap"`` mode ``truncated`` is
+        required, and a truncated step also needs ``final_value``, the value
+        of the observation the episode was cut off at (not the reset obs)."""
+        if self.time_limits == "bootstrap":
+            if truncated is None:
+                raise DynamiqConfigError(
+                    "RolloutBuffer.add() needs `truncated=` on every step: without it "
+                    "GAE cannot tell a time-limit reset from a continuing episode and "
+                    "chains advantages across episodes. Pass the env's `truncated` flag "
+                    "(or build the buffer with time_limits=\"ignore\" to opt out, "
+                    "which the compiler will reject)."
+                )
+            if truncated and not terminated and final_value is None:
+                raise DynamiqConfigError(
+                    "A truncated step needs `final_value=V(final_obs)` so GAE can "
+                    "bootstrap the cut-off episode. Use the observation returned by "
+                    "env.step(), before env.reset()."
+                )
+        elif truncated is not None or final_value is not None:
+            raise DynamiqConfigError(
+                'RolloutBuffer(time_limits="ignore") does not track truncation; '
+                'use time_limits="bootstrap" to pass `truncated=` / `final_value=`.'
+            )
         i = self._n
         self.obs[i] = obs
         self.action[i] = action
         self.reward[i] = reward
-        self.done[i] = float(done)
+        self.terminated[i] = float(terminated)
+        self.truncated[i] = float(bool(truncated) and not terminated)
+        self.final_value[i] = 0.0 if final_value is None else final_value
         self.value[i] = value
         self.log_prob[i] = log_prob
         self._n += 1
@@ -193,14 +260,25 @@ class RolloutBuffer:
         return self._n
 
     def compute_gae(self, last_value: float, gamma: float, lam: float) -> None:
-        """Generalized Advantage Estimation over the stored rollout."""
+        """Generalized Advantage Estimation over the stored rollout.
+
+        ``last_value`` is V(obs) after the final stored step. At a truncated
+        step the TD error bootstraps from ``final_value`` (the cut-off obs) and
+        the advantage recursion stops, so nothing leaks in from the next
+        episode; at a termination it neither bootstraps nor continues."""
         n = self._n
         adv = 0.0
         for t in reversed(range(n)):
-            next_value = last_value if t == n - 1 else self.value[t + 1]
-            next_nonterminal = 1.0 - self.done[t]
-            delta = self.reward[t] + gamma * next_value * next_nonterminal - self.value[t]
-            adv = delta + gamma * lam * next_nonterminal * adv
+            if self.truncated[t]:
+                next_value = self.final_value[t]
+            elif t == n - 1:
+                next_value = last_value
+            else:
+                next_value = self.value[t + 1]
+            not_terminal = 1.0 - self.terminated[t]
+            episode_continues = not_terminal * (1.0 - self.truncated[t])
+            delta = self.reward[t] + gamma * next_value * not_terminal - self.value[t]
+            adv = delta + gamma * lam * episode_continues * adv
             self.advantage[t] = adv
             self.return_[t] = adv + self.value[t]
 
@@ -229,6 +307,7 @@ class RolloutSample(Source):
         super().__init__(
             key=f"rollout{RolloutSample._counter}",
             fields=("obs", "action", "advantage", "return_", "old_log_prob"),
+            boundaries={"advantage": buffer.boundary, "return_": buffer.boundary},
         )
         self.buffer = buffer
         self.n = n

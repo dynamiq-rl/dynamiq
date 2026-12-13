@@ -18,7 +18,7 @@ from .exceptions import DynamiqConfigError, DynamiqError, DynamiqTypeError
 from .networks import ContinuousQNetwork, GaussianPolicy, Network, PolicyNetwork, QNetwork, ValueNetwork
 from .optim import SGD, Adam, CosineAnnealing, LinearDecay, OptimizerSpec, SchedulerSpec, StepDecay
 from .params import Parameter
-from .signal import Provenance, Signal, concat, maximum, minimum
+from .signal import Boundary, Provenance, Signal, concat, maximum, minimum
 from .sources import (
     ContinuousReplayBuffer,
     ContinuousReplaySample,
@@ -60,6 +60,7 @@ __all__ = [
     "StepDecay",
     "Signal",
     "Provenance",
+    "Boundary",
     "minimum",
     "maximum",
     "concat",

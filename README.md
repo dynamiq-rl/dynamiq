@@ -97,19 +97,20 @@ auto-detects CUDA when `device` is omitted.
 ## The idea
 
 An algorithm is a directed graph of `Signal` nodes. You build it with ordinary Python
-operators (`+`, `*`, indexing, `.max()`, `.detach()`, …); each node carries **two pieces
+operators (`+`, `*`, indexing, `.max()`, `.detach()`, …); each node carries **three pieces
 of static type information that ordinary tensors do not**:
 
 | Static type | Meaning | What it prevents |
 |---|---|---|
 | `provenance` | `ON_POLICY` / `OFF_POLICY` / `AGNOSTIC` (the distribution the data came from) | off-policy data inside an on-policy objective; mixing distributions |
 | `carries_grad` | whether evaluating the node is differentiably connected to learnable params | missing stop-gradient on a bootstrap/target |
+| `boundary` | `AGNOSTIC` / `RESPECTED` / `CROSSES` (how sequence-derived data such as GAE advantages treats episode ends) | advantages/returns that chain across a time-limit reset |
 
 These are computed **structurally as the graph is built**, so they cost nothing at runtime
 and are available for static analysis. The pipeline is:
 
 ```
- declare graph ──▶ dq.compile ──┬─▶ type-check (provenance + grad obligations)
+ declare graph ──▶ dq.compile ──┬─▶ type-check (provenance + boundary + grad obligations)
                                 │
                                 ├─▶ discover networks / targets / params / sources
                                 │
@@ -141,6 +142,7 @@ The compiler enforces, **before any gradient step**:
 | Off-policy data in an on-policy loss | `DynamiqTypeError`: *"requires on_policy data but … is off_policy."* |
 | Target network with no sync rule | `DynamiqConfigError` at construction time |
 | Mixing on-policy and off-policy data | `DynamiqTypeError`: *"… mixes on-policy and off-policy data."* |
+| GAE chaining across a time-limit reset | `DynamiqTypeError`: *"… may chain across episode boundaries."* |
 
 Objectives carry their requirements as **obligations that reference specific graph
 nodes**, so even hand-composed objectives (e.g. SAC's actor and temperature losses) are
@@ -232,6 +234,27 @@ algo = dq.compile([policy_loss, value_loss, entropy_bonus], opt=dq.Adam(3e-4))
 `ON_POLICY` data; passing a `ReplaySample` here is a compile error. GAE is computed by
 `rollout.compute_gae(last_value, gamma, lam)` before the update epochs.
 
+**Episode boundaries.** A rollout usually holds several episodes, and an episode cut off
+by a time limit is *not* a terminal state. If the buffer is only told `terminated`, GAE
+bootstraps the cut-off step from $V$ of the *next* episode's reset observation and keeps
+accumulating advantages across the reset. Nothing crashes; the advantages are just wrong.
+So `RolloutBuffer.add` takes the termination and the truncation separately:
+
+```python
+next_obs, reward, terminated, truncated, _ = env.step(action)
+final_value = None
+if truncated and not terminated:                       # time limit: bootstrap from V(final obs)
+    final_value = float(vf.module(torch.as_tensor(next_obs)).item())   # obs *before* env.reset()
+rollout.add(obs, action, reward, terminated, value, logp,
+            truncated=truncated, final_value=final_value)
+```
+
+At a truncated step GAE uses `final_value` as $V(s_{t+1})$ and stops the recursion; at a
+termination it neither bootstraps nor continues. Leaving out `truncated=` is a
+`DynamiqConfigError`. A collector that cannot report truncation can opt out with
+`RolloutBuffer(..., time_limits="ignore")`, but its `advantage` and `return_` are then typed
+`Boundary.CROSSES`, and compiling any objective built on them is a `DynamiqTypeError`.
+
 ### 3. SAC (discrete): actor-critic, off-policy
 
 Twin critics $Q_{\theta_1}, Q_{\theta_2}$, a stochastic policy $\pi_\phi$, and a learned
@@ -315,8 +338,9 @@ Three different algorithm *families*, expressed in the same primitives, all solv
 Calling a target always yields a detached signal.
 
 **Sources.** `ReplayBuffer(capacity, obs_dim)` + `ReplaySample(buffer, n)` (fields:
-`obs, action, reward, next_obs, done`, **OFF_POLICY**); `RolloutBuffer(capacity, obs_dim)`
-(`.add`, `.compute_gae(last_value, gamma, lam)`, `.reset_storage`) + `RolloutSample(buffer, n)`
+`obs, action, reward, next_obs, done`, **OFF_POLICY**); `RolloutBuffer(capacity, obs_dim, time_limits="bootstrap")`
+(`.add(obs, action, reward, terminated, value, log_prob, *, truncated, final_value=None)`,
+`.compute_gae(last_value, gamma, lam)`, `.reset_storage`) + `RolloutSample(buffer, n)`
 (fields: `obs, action, advantage, return_, old_log_prob`, **ON_POLICY**).
 
 **Distributions.** `Categorical(logits)` provides `.log_prob(a)`, `.entropy()`, `.probs()`,
@@ -343,7 +367,7 @@ module-level `dq.minimum(a, b)`, `dq.maximum(a, b)`.
 
 ```
 dynamiq/
-  signal.py     # the IR: Signal nodes, provenance + carries_grad typing, operators
+  signal.py     # the IR: Signal nodes, provenance + carries_grad + boundary typing, operators
   networks.py   # QNetwork / PolicyNetwork (learnable function approximators)
   targets.py    # Target: auto-detached, mandatorily-synced target networks
   sources.py    # ReplayBuffer/ReplaySample (off-policy), RolloutBuffer/RolloutSample + GAE (on-policy)
@@ -377,7 +401,7 @@ pytest -q
 
 The suite is intentionally about the *product*: it proves the classic RL footguns become
 loud compile-time errors (missing stop-grad, off-policy data in on-policy losses, unsynced
-targets), and that all three families compile, step, and learn.
+targets, GAE chaining across episode boundaries), and that all three families compile, step, and learn.
 
 ---
 
