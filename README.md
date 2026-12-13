@@ -20,7 +20,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="python">
   <img src="https://img.shields.io/badge/backend-PyTorch-ee4c2c" alt="pytorch">
-  <img src="https://img.shields.io/badge/tests-11%20passing-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/tests-39%20passing-brightgreen" alt="tests">
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="status">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
 </p>
@@ -83,7 +83,7 @@ pip install -e ".[examples,dev]"      # CPU wheel by default
 Run the test suite and the examples:
 
 ```bash
-pytest -q                               # 11 tests, all green
+pytest -q                               # 39 tests, all green
 python examples/dqn_cartpole.py         # DQN: value-based, off-policy
 python examples/ppo_cartpole.py         # PPO: policy-gradient, on-policy
 python examples/sac_discrete_cartpole.py# SAC: actor-critic, off-policy
@@ -377,7 +377,7 @@ dynamiq/
   compiler.py   # type-check -> instantiate -> executable Algorithm.step()
   verify.py     # verify() linting + explain() introspection
 examples/       # dqn / ppo / sac, each learning CartPole end-to-end
-tests/          # type-checker + learning-smoke tests (11, all green)
+tests/          # type-checker, GAE episode-boundary + learning-smoke tests
 ```
 
 ---
